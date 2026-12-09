@@ -422,7 +422,8 @@ namespace RoleplayingVoiceCore
         public async Task<Tuple<bool, string>> GetCharacterAudio(Stream outputStream, string text, string originalValue, string rawText, string character,
             bool gender, string backupVoice = "", bool aggressiveCache = false, VoiceModel voiceModel = VoiceModel.Speed, string extraJson = "",
             bool redoLine = false, bool overrideGeneration = false, bool useMuteList = false, VoiceLinePriority overrideVoiceLinePriority = VoiceLinePriority.None,
-            bool ignoreRefreshCache = false, HttpListenerResponse resp = null, CancellationToken cancellationToken = default)
+            bool ignoreRefreshCache = false, HttpListenerResponse resp = null, CancellationToken cancellationToken = default,
+            Action<WaveStream> streamingPlaybackCallback = null)
         {
             string primaryRelayServer = GetPrimaryRelayServer();
             string currentRelayServer = primaryRelayServer;
@@ -585,6 +586,7 @@ namespace RoleplayingVoiceCore
                         }
                         MemoryStream memoryStream = new MemoryStream();
                         bool streamedToResponse = false;
+                        bool streamedToPlayback = false;
                         async Task<(bool Success, HttpStatusCode? StatusCode)> SendVoiceRequestAsync(string relayServer, string requestJson, string requestType, string voiceLogSuffix)
                         {
                             using (HttpClient httpClient = new HttpClient())
@@ -620,6 +622,15 @@ namespace RoleplayingVoiceCore
                                                     await result.CopyToAsync(tee, 81920, cancellationToken);
                                                     await tee.FlushAsync(cancellationToken);
                                                 }
+                                                else if (streamingPlaybackCallback != null
+                                                    && post.Content.Headers.ContentType?.MediaType?.Equals("audio/mpeg", StringComparison.OrdinalIgnoreCase) == true)
+                                                {
+                                                    await CopyRelayAudioWithPlaybackAsync(result, memoryStream, waveStream =>
+                                                    {
+                                                        streamedToPlayback = true;
+                                                        streamingPlaybackCallback(waveStream);
+                                                    }, cancellationToken);
+                                                }
                                                 else
                                                 {
                                                     await result.CopyToAsync(memoryStream, cancellationToken);
@@ -640,9 +651,9 @@ namespace RoleplayingVoiceCore
                             string requestJson = JsonConvert.SerializeObject(request);
                             async Task<bool> TryPrimaryRelayFallbackAsync(string failureReason)
                             {
-                                if (streamedToResponse)
+                                if (streamedToResponse || streamedToPlayback)
                                 {
-                                    DebugLog($"[GetCharacterAudio] {requestType}: skipping fallback after playback stream started.");
+                                    DebugLog($"[GetCharacterAudio] {requestType}: skipping fallback after response playback started.");
                                     return false;
                                 }
                                 try
@@ -875,6 +886,63 @@ namespace RoleplayingVoiceCore
             }
             DebugLog($"[GetCharacterAudio] END succeeded={succeeded} voiceEngine='{voiceEngine}' outputStreamLength={outputStream.Length}");
             return new Tuple<bool, string>(succeeded, voiceEngine.Replace("Elevenlabs", "ETTS").Replace("OK", "XTTS"));
+        }
+
+        private static async Task CopyRelayAudioWithPlaybackAsync(Stream responseStream, MemoryStream cacheBuffer,
+            Action<WaveStream> playbackCallback, CancellationToken cancellationToken)
+        {
+            var input = new StreamingMp3Input();
+            async Task PumpResponseAsync()
+            {
+                byte[] buffer = new byte[16 * 1024];
+                try
+                {
+                    int read;
+                    while ((read = await responseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+                    {
+                        await cacheBuffer.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                        await input.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                    }
+                }
+                finally
+                {
+                    input.Complete();
+                }
+            }
+
+            Task pumpTask = PumpResponseAsync();
+            StreamingMp3WaveStream? playerStream = null;
+            try
+            {
+                try
+                {
+                    playerStream = await Task.Run(() => new StreamingMp3WaveStream(input), cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    DebugLog($"[GetCharacterAudio] Realtime MP3 decoder unavailable; keeping buffered playback: {exception.Message}");
+                    input.Complete();
+                    await pumpTask;
+                    cacheBuffer.Position = 0;
+                    return;
+                }
+
+                try
+                {
+                    playbackCallback(playerStream);
+                    playerStream = null;
+                }
+                finally
+                {
+                    playerStream?.Dispose();
+                }
+                await pumpTask;
+            }
+            catch
+            {
+                input.Complete();
+                throw;
+            }
         }
 
         public WaveStream StreamToFoundationReader(Stream stream)

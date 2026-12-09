@@ -155,7 +155,11 @@ namespace RoleplayingMediaCore {
                         if (player == null) {
                             break;
                         }
-                        if (player.Position > player.Length * 0.985f) {
+                        if (!player.CanSeek) {
+                            if (_wavePlayer?.PlaybackState == PlaybackState.Stopped) {
+                                break;
+                            }
+                        } else if (player.Position > player.Length * 0.985f) {
                             if (!stopwatch.IsRunning) {
                                 stopwatch.Start();
                             }
