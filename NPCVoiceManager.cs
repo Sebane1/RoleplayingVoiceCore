@@ -584,6 +584,7 @@ namespace RoleplayingVoiceCore
                             return new Tuple<bool, string>(false, "RelayUnavailable");
                         }
                         MemoryStream memoryStream = new MemoryStream();
+                        bool streamedToResponse = false;
                         async Task<(bool Success, HttpStatusCode? StatusCode)> SendVoiceRequestAsync(string relayServer, string requestJson, string requestType, string voiceLogSuffix)
                         {
                             using (HttpClient httpClient = new HttpClient())
@@ -592,7 +593,11 @@ namespace RoleplayingVoiceCore
                                 httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                                 httpClient.Timeout = VoiceRequestTimeout;
                                 DebugLog($"[GetCharacterAudio] {requestType}: Sending to {httpClient.BaseAddress}{voiceLogSuffix}...");
-                                using (var post = await httpClient.PostAsync(httpClient.BaseAddress, new StringContent(requestJson), cancellationToken))
+                                using var message = new HttpRequestMessage(HttpMethod.Post, httpClient.BaseAddress)
+                                {
+                                    Content = new StringContent(requestJson)
+                                };
+                                using (var post = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
                                 {
                                     DebugLog($"[GetCharacterAudio] {requestType}: Response status={post.StatusCode} reason='{post.ReasonPhrase}'");
                                     if (post.StatusCode == HttpStatusCode.OK)
@@ -604,11 +609,21 @@ namespace RoleplayingVoiceCore
                                             {
                                                 resp.StatusCode = (int)HttpStatusCode.OK;
                                                 resp.StatusDescription = voiceEngine;
+                                                resp.SendChunked = true;
                                             }
                                             if (!recoverLineType)
                                             {
-                                                await result.CopyToAsync(memoryStream, cancellationToken);
-                                                await result.FlushAsync(cancellationToken);
+                                                if (resp?.OutputStream != null)
+                                                {
+                                                    using var tee = new RelayTeeStream(memoryStream, resp.OutputStream);
+                                                    streamedToResponse = true;
+                                                    await result.CopyToAsync(tee, 81920, cancellationToken);
+                                                    await tee.FlushAsync(cancellationToken);
+                                                }
+                                                else
+                                                {
+                                                    await result.CopyToAsync(memoryStream, cancellationToken);
+                                                }
                                                 memoryStream.Position = 0;
                                             }
                                             succeeded = true;
@@ -625,6 +640,11 @@ namespace RoleplayingVoiceCore
                             string requestJson = JsonConvert.SerializeObject(request);
                             async Task<bool> TryPrimaryRelayFallbackAsync(string failureReason)
                             {
+                                if (streamedToResponse)
+                                {
+                                    DebugLog($"[GetCharacterAudio] {requestType}: skipping fallback after playback stream started.");
+                                    return false;
+                                }
                                 try
                                 {
                                     var fallbackAttempt = await SendVoiceRequestAsync(primaryRelayServer, requestJson, requestType, voiceLogSuffix);
@@ -742,7 +762,7 @@ namespace RoleplayingVoiceCore
                             };
                             await SendVoiceRequestWithFallbackAsync(ttsRequest, "TTS", $" voice='{ttsRequest.Voice}'");
                         }
-                        if (!recoverLineType)
+                        if (!recoverLineType && !streamedToResponse)
                         {
                             await memoryStream.CopyToAsync(outputStream, cancellationToken);
                             memoryStream.Position = 0;
