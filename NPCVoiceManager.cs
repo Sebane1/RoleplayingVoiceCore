@@ -14,8 +14,6 @@ namespace RoleplayingVoiceCore
     public class NPCVoiceManager
     {
         private const string PrimaryRelayAlias = "Primary Relay (CA)";
-        private const string PrimaryRelayServer = "http://ai.hubujubu.com:5671";
-        private const string ArtemisRelayServer = "http://ai.hubujubu.com:5671";
         private static readonly TimeSpan VoiceRequestTimeout = TimeSpan.FromSeconds(45);
         private static readonly TimeSpan ClosestRelayFailureCooldown = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan RelayCircuitBreakerCooldown = TimeSpan.FromSeconds(30);
@@ -100,7 +98,7 @@ namespace RoleplayingVoiceCore
                 ClientRegistrationRequest clientRegistrationRequest = new ClientRegistrationRequest();
                 using (HttpClient httpClient = new HttpClient())
                 {
-                    httpClient.BaseAddress = new Uri("http://ai.hubujubu.com:5677");
+                    httpClient.BaseAddress = new Uri(ServerRegistrationRequest.GetAIDataProxyEndpoint(5677));
                     httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                     httpClient.Timeout = new TimeSpan(0, 6, 0);
                     var post = await httpClient.PostAsync(httpClient.BaseAddress, new StringContent(JsonConvert.SerializeObject(clientRegistrationRequest)));
@@ -122,19 +120,11 @@ namespace RoleplayingVoiceCore
         }
         private string GetPrimaryRelayServer()
         {
-            return _isServer || Environment.MachineName == "ARTEMISDIALOGUE" ? ArtemisRelayServer : PrimaryRelayServer;
+            return ServerRegistrationRequest.GetAIDataProxyEndpoint(5671);
         }
-        //private bool ShouldUseClosestRelay()
-        //{
-        //    // Keep the closest-relay preference enabled, but skip it while a recent request failure is cooling down.
-        //    return _useCustomRelayServer
-        //        && useClosestRelay
-        //        && DateTime.UtcNow >= _closestRelayBlockedUntilUtc;
-        //}
 
         private void MarkClosestRelayUnavailable(string reason)
         {
-            // Keep the user's "closest relay" preference, but avoid hammering a relay that just timed out.
             _closestRelayBlockedUntilUtc = DateTime.UtcNow.Add(ClosestRelayFailureCooldown);
             _currentServerAlias = PrimaryRelayAlias;
             DebugLog($"[GetCharacterAudio] Closest relay unavailable; using primary relay for {ClosestRelayFailureCooldown.TotalMinutes:0} minutes. Reason: {reason}");
@@ -187,9 +177,6 @@ namespace RoleplayingVoiceCore
                 DebugLog($"[GetCharacterAudio] Relay request failed ({_consecutiveRelayFailures}/{RelayCircuitBreakerFailureThreshold}): {reason}");
                 if (_consecutiveRelayFailures >= RelayCircuitBreakerFailureThreshold)
                 {
-                    // When relays are repeatedly stalling, stop queuing new uncached
-                    // dialogue briefly. New dialogue can still play from cache, and
-                    // the next uncached line will retry after the cooldown.
                     _relayCircuitOpenUntilUtc = DateTime.UtcNow.Add(RelayCircuitBreakerCooldown);
                     _consecutiveRelayFailures = 0;
                     _closestRelayBlockedUntilUtc = DateTime.UtcNow.Add(ClosestRelayFailureCooldown);
@@ -240,14 +227,13 @@ namespace RoleplayingVoiceCore
             {
                 try
                 {
-                    string currentRelayServer = "http://ai.hubujubu.com:5684";
+                    string currentRelayServer = ServerRegistrationRequest.GetAIDataProxyEndpoint(5684);
                     MemoryStream memoryStream = new MemoryStream();
                     InformationRequest informationRequest = new InformationRequest();
                     informationRequest.InformationRequestType = InformationRequestType.GetVoiceLineList;
                     using (HttpClient httpClient = new HttpClient())
                     {
                         httpClient.BaseAddress = new Uri(currentRelayServer);
-                        //httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                         httpClient.Timeout = new TimeSpan(0, 6, 0);
                         string requestJson = JsonConvert.SerializeObject(informationRequest);
                         using (BinaryWriter streamWriter = new BinaryWriter(memoryStream))
@@ -282,7 +268,7 @@ namespace RoleplayingVoiceCore
 
         public async Task<bool> UploadCharacterVoicePack(string characterName)
         {
-            string currentRelayServer = "http://ai.hubujubu.com:5684";
+            string currentRelayServer = ServerRegistrationRequest.GetAIDataProxyEndpoint(5684);
             string path = Path.Combine(_editorCacheLocation, characterName);
             string zipPath = path + ".zip";
             if (File.Exists(zipPath))
@@ -301,7 +287,6 @@ namespace RoleplayingVoiceCore
             using (HttpClient httpClient = new HttpClient())
             {
                 httpClient.BaseAddress = new Uri(currentRelayServer);
-                //httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 httpClient.Timeout = new TimeSpan(0, 6, 0);
                 stream.Position = 0;
                 var post = await httpClient.PostAsync(httpClient.BaseAddress, new StreamContent(stream));
@@ -430,16 +415,7 @@ namespace RoleplayingVoiceCore
             bool recoverLineType = false;
             bool isServerRequest = resp != null;
             string characterGendered = character + (gender ? "_0" : "_1");
-            //if (ShouldUseClosestRelay())
-            //{
-            //    currentRelayServer = "http://" + _customRelayServer + ":" + _port;
-            //    _currentServerAlias = _closestServerAlias;
-            //    usingClosestRelay = true;
-            //}
-            //else
-            //{
-                _currentServerAlias = PrimaryRelayAlias;
-            //}
+            _currentServerAlias = PrimaryRelayAlias;
             string voiceEngine = "";
             bool succeeded = false;
             DebugLog($"[GetCharacterAudio] START char='{character}' gendered='{characterGendered}' cacheLoaded={_cacheLoaded} cachePath='{_cachePath}' server='{currentRelayServer}'");
@@ -604,7 +580,7 @@ namespace RoleplayingVoiceCore
                                     {
                                         using (var result = await post.Content.ReadAsStreamAsync(cancellationToken))
                                         {
-                                            voiceEngine = post.ReasonPhrase;
+                                            voiceEngine = post.ReasonPhrase == "FishAudio" ? "ETTS" : post.ReasonPhrase;
                                             if (resp != null && !recoverLineType)
                                             {
                                                 resp.StatusCode = (int)HttpStatusCode.OK;
@@ -663,9 +639,6 @@ namespace RoleplayingVoiceCore
                                 }
                                 catch (Exception ex) when (IsRetryableRelayException(ex))
                                 {
-                                    // HttpClient timeouts also surface as OperationCanceledException/TaskCanceledException.
-                                    // If the caller did not cancel the request, treat it as a relay failure and keep the
-                                    // exception out of the outer GetCharacterAudio failure path.
                                     RecordRelayFailure($"{requestType} fallback after {failureReason} failed with {DescribeRelayException(ex)}");
                                     return false;
                                 }
@@ -688,8 +661,6 @@ namespace RoleplayingVoiceCore
                                 }
                                 if (attempt.StatusCode.HasValue && IsTransientRelayStatus(attempt.StatusCode.Value))
                                 {
-                                    // A closest relay can be temporarily unhealthy even though the primary relay is fine.
-                                    // Retry once on primary so playback can recover without a plugin restart.
                                     MarkClosestRelayUnavailable($"{requestType} returned {attempt.StatusCode.Value}");
                                     return await TryPrimaryRelayFallbackAsync(attempt.StatusCode.Value.ToString());
                                 }
@@ -697,8 +668,6 @@ namespace RoleplayingVoiceCore
                             }
                             catch (OperationCanceledException) when (IsCallerCancellation(cancellationToken))
                             {
-                                // The caller moved on to another dialogue line. This is expected
-                                // and should not count as a relay outage.
                                 DebugLog($"[GetCharacterAudio] {requestType}: cancelled by newer dialogue request.");
                                 throw;
                             }
@@ -790,8 +759,6 @@ namespace RoleplayingVoiceCore
                                         string relativeFolderPath = characterGendered + "\\";
                                         string filePath = relativeFolderPath + CreateMD5(characterGendered + text) + ".mp3";
                                         _characterVoices.VoiceEngine[characterGendered][text] = voiceEngine;
-                                        // New voice lines won't have a catalogue entry yet, so only delete an old cache file
-                                        // when this text is replacing an existing generated line.
                                         if (_characterVoices.VoiceCatalogue[characterGendered].TryGetValue(text, out var existingFilePath))
                                         {
                                             string fileToDelete = Path.Combine(_cachePath, existingFilePath);
@@ -839,10 +806,6 @@ namespace RoleplayingVoiceCore
                                                     alreadySaving = false;
                                                 }
                                                 cacheSaveTimer.Restart();
-                                                //if (cacheTimer.ElapsedMilliseconds > 600000) {
-                                                //    RefreshCache(_cacheLocation);
-                                                //    cacheTimer.Restart();
-                                                //}
                                             }
                                         }
                                     }
@@ -874,7 +837,7 @@ namespace RoleplayingVoiceCore
                 }
             }
             DebugLog($"[GetCharacterAudio] END succeeded={succeeded} voiceEngine='{voiceEngine}' outputStreamLength={outputStream.Length}");
-            return new Tuple<bool, string>(succeeded, voiceEngine.Replace("Elevenlabs", "ETTS").Replace("OK", "XTTS"));
+            return new Tuple<bool, string>(succeeded, voiceEngine.Replace("Elevenlabs", "ETTS").Replace("FishAudio", "FTTS").Replace("OK", "XTTS"));
         }
 
         public WaveStream StreamToFoundationReader(Stream stream)
@@ -883,21 +846,12 @@ namespace RoleplayingVoiceCore
         }
         public static string CreateMD5(string input)
         {
-            // Use input string to calculate MD5 hash
             using (System.Security.Cryptography.MD5 md5 = System.Security.Cryptography.MD5.Create())
             {
                 byte[] inputBytes = System.Text.Encoding.ASCII.GetBytes(input);
                 byte[] hashBytes = md5.ComputeHash(inputBytes);
 
-                return Convert.ToHexString(hashBytes); // .NET 5 +
-
-                // Convert the byte array to hexadecimal string prior to .NET 5
-                // StringBuilder sb = new System.Text.StringBuilder();
-                // for (int i = 0; i < hashBytes.Length; i++)
-                // {
-                //     sb.Append(hashBytes[i].ToString("X2"));
-                // }
-                // return sb.ToString();
+                return Convert.ToHexString(hashBytes);
             }
         }
         private string PickVoiceBasedOnNameAndGender(string character, bool gender)
