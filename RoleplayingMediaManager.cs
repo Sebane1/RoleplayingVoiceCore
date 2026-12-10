@@ -86,6 +86,64 @@ namespace RoleplayingMediaCore
             InitializationCallbacks += initializationCallbacks;
         }
 
+        public RoleplayingMediaManager(string apiKey, string cache, NetworkedClient client,
+            CharacterVoices? characterVoices = null, EventHandler<string> initializationCallbacks = null)
+            : this(cache, client, characterVoices, initializationCallbacks)
+        {
+            ElevenLabsApiKey = apiKey;
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                apiValid = false;
+            }
+            else
+            {
+                _apiKey = apiKey;
+                Task.Run(() => SetAPI(apiKey));
+            }
+
+            Task.Run(() =>
+            {
+                RefreshElevenlabsSubscriptionInfo();
+                RefreshFishAudioSubscriptionInfo();
+                GetVoiceListElevenlabs();
+                Directory.CreateDirectory(cache);
+                string script = @"cd /d" + cache + "\r\n" + _batchInstall;
+                installBatchFile = Path.Combine(cache, "install.bat");
+                File.WriteAllText(installBatchFile, script);
+                script = @"cd /d" + cache + "\r\n" + _installPythonBatch;
+                pythonBatchFile = Path.Combine(cache, "pythonInstall.bat");
+                File.WriteAllText(pythonBatchFile, script);
+            });
+        }
+
+        public void InstallPython()
+        {
+            string? batchPath = pythonBatchFile;
+            if (string.IsNullOrWhiteSpace(batchPath) || !File.Exists(batchPath))
+            {
+                InitializationCallbacks?.Invoke(this, "[Roleplaying Voice Core] Python installer is not ready yet.");
+                return;
+            }
+
+            var processStart = new ProcessStartInfo(batchPath)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                CreateNoWindow = true
+            };
+            var process = new Process { StartInfo = processStart, EnableRaisingEvents = true };
+            process.OutputDataReceived += Process_OutputDataReceived;
+            process.ErrorDataReceived += Process_ErrorDataReceived;
+            process.Start();
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            InitializationCallbacks?.Invoke(this, "[Roleplaying Voice Core] Python not detected, attempting to auto install.");
+            _pythonAutoInstalled = true;
+        }
+
         public void InitializeElevenlabs()
         {
             if (string.IsNullOrWhiteSpace(ElevenLabsApiKey))
